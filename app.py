@@ -17,11 +17,17 @@ from datetime import datetime, timedelta, time
 from urllib.parse import quote
 
 import pandas as pd
+import pydeck as pdk          # streamlit 설치 시 함께 설치됨 (따로 설치 불필요)
 import streamlit as st
 
 # app.py와 같은 폴더의 데이터 파일 (실행 위치가 달라도 찾을 수 있게)
 DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "busan_data.json")
-DAY_COLORS = ["#E63946", "#1D78C8", "#2A9D5A", "#F4A225", "#8C50C8"]
+
+# 부산 바다 느낌의 푸른색 팔레트 (R, G, B)
+NAVY = [11, 61, 110]        # 관광지
+SEA = [30, 136, 229]        # 이동 경로 선
+SKY = [79, 195, 247]        # 식당·카페
+START = [0, 96, 100]        # 출발점
 
 
 # ──────────────────────────────────────────────
@@ -204,19 +210,102 @@ def map_links(name):
     return f"https://map.kakao.com/link/search/{q}", f"https://map.naver.com/p/search/{q}"
 
 
-def draw_map(day_results):
-    """일차별 색깔로 방문 장소를 지도에 점으로 표시"""
-    points = []
-    for i, d in enumerate(day_results):
-        for r in d["rows"]:
-            if r["구분"] == "🕐 자유":
-                continue
-            is_tour = "관광" in r["구분"]
-            points.append({"lat": r["lat"], "lon": r["lon"],
-                           "color": DAY_COLORS[i % len(DAY_COLORS)] if is_tour else "#888888",
-                           "size": 150 if is_tour else 80})
-    if points:
-        st.map(pd.DataFrame(points), latitude="lat", longitude="lon", color="color", size="size")
+def draw_map(day):
+    """하루 동선을 선으로 잇고, 각 점에 순번과 장소명을 표시"""
+    points = [{"lat": day["start"][0], "lon": day["start"][1], "label": "출발 " + day["start_name"],
+               "color": START, "radius": 9}]
+    n = 0
+    for r in day["rows"]:
+        if r["구분"] == "🕐 자유":
+            continue
+        n += 1
+        is_tour = "관광" in r["구분"]
+        points.append({"lat": r["lat"], "lon": r["lon"], "label": f'{n}. {r["장소"]}',
+                       "color": NAVY if is_tour else SKY, "radius": 9 if is_tour else 7})
+
+    # 모든 점이 지도(약 650x380px)에 들어오는 확대 수준 계산
+    # (deck.gl은 줌 0에서 세계 폭이 512px, 위도는 메르카토르 보정 x1.25, 라벨 공간을 위해 오른쪽 여유)
+    lats = [p["lat"] for p in points]
+    lons = [p["lon"] for p in points]
+    lat_span = max(max(lats) - min(lats), 0.004) * 1.25
+    lon_span = max(max(lons) - min(lons), 0.004)
+    zoom = min(math.log2(650 * 360 / 512 / lon_span), math.log2(380 * 360 / 512 / lat_span))
+    zoom = max(9, min(15, zoom - 0.2))
+    center_lon = (max(lons) + min(lons)) / 2 + 110 * 360 / 512 / 2 ** zoom   # 라벨 폭만큼 오른쪽으로
+
+    # ---- 라벨 위치 정하기: 겹치지 않는 방향(오른쪽·왼쪽·위·아래)을 차례로 시도 ----
+    scale = 512 * 2 ** zoom / 360
+
+    def to_px(p):
+        y = math.degrees(math.log(math.tan(math.pi / 4 + math.radians(p["lat"]) / 2)))
+        return p["lon"] * scale, -y * scale
+
+    # 거의 같은 자리(14px 이내)에 있는 장소는 한 라벨로 묶기
+    labels = []
+    for p in points:
+        x, y = to_px(p)
+        for g in labels:
+            if abs(g["x"] - x) < 14 and abs(g["y"] - y) < 14:
+                g["label"] += "\n" + p["label"]
+                break
+        else:
+            labels.append(dict(p, x=x, y=y))
+
+    def text_width(text):
+        return max(sum(14 if ord(ch) > 0x3000 else 8 for ch in line) for line in text.split("\n")) + 14
+
+    def overlap(b1, b2):
+        return max(0, min(b1[2], b2[2]) - max(b1[0], b2[0])) * max(0, min(b1[3], b2[3]) - max(b1[1], b2[1]))
+
+    obstacles = [(q["x"] - 10, q["y"] - 10, q["x"] + 10, q["y"] + 10) for q in labels]   # 점 자리
+    tries = [(14, 0, "start"), (-14, 0, "end"), (10, -22, "start"), (10, 22, "start"),
+             (-10, -22, "end"), (-10, 22, "end"), (10, -40, "start"), (10, 40, "start")]
+    for g in labels:
+        w, h = text_width(g["label"]), 20 * (g["label"].count("\n") + 1)
+        best = None
+        for dx, dy, anchor in tries:
+            left = g["x"] + dx if anchor == "start" else g["x"] + dx - w
+            box = (left, g["y"] + dy - h / 2, left + w, g["y"] + dy + h / 2)
+            cost = sum(overlap(box, o) for o in obstacles)
+            if best is None or cost < best[0]:
+                best = (cost, box, dx, dy, anchor)
+            if cost == 0:
+                break
+        _, box, dx, dy, anchor = best
+        g.update(offset=[dx, dy], anchor=anchor)
+        obstacles.append(box)
+        del g["x"], g["y"]
+
+    layers = [
+        pdk.Layer("PathLayer", [{"path": day["path"]}], get_path="path", get_color=SEA,
+                  width_min_pixels=4, opacity=0.8),
+        pdk.Layer("ScatterplotLayer", points, get_position="[lon, lat]", get_fill_color="color",
+                  get_radius="radius", radius_units="'pixels'", stroked=True,
+                  get_line_color=[255, 255, 255], line_width_min_pixels=2, pickable=True),
+        pdk.Layer("TextLayer", labels, get_position="[lon, lat]", get_text="label",
+                  get_size=14, get_color=[13, 43, 69], get_text_anchor="anchor", get_alignment_baseline="'center'",
+                  get_pixel_offset="offset",
+                  # pydeck은 문자열 옵션을 함수로 바꾸므로, 글자 그대로 넘길 값은 따옴표로 한 번 더 감싼다
+                  character_set="'auto'",                       # 한글 표시용
+                  font_family="'Malgun Gothic, Apple SD Gothic Neo, Noto Sans KR, sans-serif'",
+                  background=True, get_background_color=[255, 255, 255, 230],
+                  background_padding=[6, 3], font_weight=700),
+    ]
+    view = pdk.ViewState(latitude=(max(lats) + min(lats)) / 2, longitude=center_lon, zoom=zoom)
+    st.pydeck_chart(pdk.Deck(layers=layers, initial_view_state=view, height=460, map_style=pdk.map_styles.CARTO_LIGHT,
+                             tooltip={"text": "{label}"}), height=460)
+
+
+CSS = """
+<style>
+.hero {background: linear-gradient(120deg, #0B3D6E 0%, #1565C0 55%, #4FC3F7 100%);
+       padding: 28px 32px; border-radius: 16px; color: white; margin-bottom: 18px;}
+.hero h1 {color: white; margin: 0; font-size: 2.1rem;}
+.hero p {color: #E3F2FD; margin: 6px 0 0 0;}
+[data-testid="stSidebar"] {background: linear-gradient(180deg, #E3F2FD 0%, #F5FAFF 100%);}
+[data-testid="stMetric"] {background: #E3F2FD; border-radius: 12px; padding: 10px 14px;}
+</style>
+"""
 
 
 def main():
@@ -224,8 +313,10 @@ def main():
     data = load_data()
     places, restaurants, starts = data["places"], data["restaurants"], data["start_points"]
 
-    st.title("🌊 부산 여행 코스 추천")
-    st.caption("가고 싶은 곳을 고르면 동선을 짜고, 중간중간 근처 맛집과 카페를 넣어 드려요.")
+    st.markdown(CSS, unsafe_allow_html=True)
+    st.markdown('<div class="hero"><h1>🌊 부산 여행 코스 추천</h1>'
+                '<p>가고 싶은 곳을 고르면 동선을 짜고, 중간중간 근처 맛집과 카페를 넣어 드려요.</p></div>',
+                unsafe_allow_html=True)
 
     # ---- 사이드바: 여행 조건 입력 ----
     with st.sidebar:
@@ -233,7 +324,9 @@ def main():
         days = st.number_input("여행 일수", 1, 5, 2)
         arrive = st.selectbox("첫날 출발 지점", [k for k in starts if "숙소" not in k] + [k for k in starts if "숙소" in k])
         hotel = st.selectbox("숙소 위치 (2일차부터 출발점)", [k for k in starts if "숙소" in k] + ["부산역"])
-        start_time = st.time_input("하루 일정 시작 시각", time(10, 0))
+        time_options = [time(h, m) for h in range(7, 14) for m in (0, 30)]
+        start_time = st.selectbox("하루 일정 시작 시각", time_options, index=time_options.index(time(10, 0)),
+                                  format_func=lambda t: ("오전 " if t.hour < 12 else "오후 ") + t.strftime("%I:%M"))
         mode = st.radio("이동 수단", ["대중교통", "자가용·택시"], horizontal=True)
 
         st.header("② 취향")
@@ -243,14 +336,14 @@ def main():
         fill = st.checkbox("시간이 남으면 근처 명소 자동 추가", True)
 
     # ---- 본문: 장소 고르기 ----
-    st.subheader("② 가고 싶은 장소를 골라 주세요")
-    areas = sorted({p["area"] for p in places})
-    picked_names = []
-    cols = st.columns(4)
-    for i, area in enumerate(areas):
-        with cols[i % 4]:
-            names = [p["name"] for p in places if p["area"] == area]
-            picked_names += st.multiselect(f"📌 {area}", names, key=f"area_{area}")
+    st.subheader("③ 가고 싶은 장소를 골라 주세요")
+    info = {p["name"]: p for p in places}
+    picked_names = st.multiselect(
+        "장소 검색", sorted(info, key=lambda n: (info[n]["area"], n)),
+        format_func=lambda n: f'{n}  ·  {info[n]["area"]} / {info[n]["category"]}',
+        placeholder="장소 이름, 지역, 종류로 검색 (예: 해운대, 시장, 전망대)")
+    if picked_names:
+        st.caption(f"선택한 장소 {len(picked_names)}곳")
 
     with st.expander("장소 설명 보기"):
         st.dataframe(pd.DataFrame(places)[["area", "name", "category", "stay", "desc"]]
@@ -294,6 +387,7 @@ def main():
         used = trial_used
         back, _ = travel_minutes(path[-1][::-1], hotel_pos, mode)
         day_results.append({"rows": rows, "path": path, "end": end_t, "back": back,
+                            "start": start_pos, "start_name": arrive if i == 0 else hotel,
                             "km": route_length(start_pos, day_places)})
     total_places = len(in_plan)
 
@@ -301,9 +395,6 @@ def main():
     st.success(f"총 {total_places}곳 · {days}일 코스를 만들었어요!")
     if auto_added:
         st.caption("➕ 시간이 남아 근처 명소를 추가했어요: " + ", ".join(auto_added))
-
-    draw_map(day_results)
-    st.caption("점 색깔 = 일차 (빨강 1일차 · 파랑 2일차 · 초록 3일차 …), 회색 점 = 식당·카페")
 
     tabs = st.tabs([f"{i + 1}일차" for i in range(days)])
     for i, (tab, d) in enumerate(zip(tabs, day_results)):
@@ -314,9 +405,12 @@ def main():
             c1, c2, c3 = st.columns(3)
             c1.metric("방문 장소", f'{sum("관광" in r["구분"] for r in d["rows"])}곳')
             c2.metric("관광지 간 이동거리(직선)", f'{d["km"]:.1f} km')
-            c3.metric("일정 종료", d["end"].strftime("%H:%M"), f'숙소까지 약 {d["back"]}분', delta_color="off")
+            c3.metric("일정 종료", d["end"].strftime("%H:%M"), f'숙소까지 약 {d["back"]}분', delta_color="off", delta_arrow="off")
             if d["end"].time() > time(21, 30) or d["end"].date() > datetime.today().date():
                 st.warning("이날 일정이 늦게 끝나요. 장소를 줄이거나 여행 일수를 늘려 보세요.")
+
+            draw_map(d)
+            st.caption("진한 파랑 = 관광지 · 하늘색 = 식당·카페 · 청록 = 출발점 / 숫자는 방문 순서")
 
             df = pd.DataFrame(d["rows"])[["시작", "종료", "구분", "장소", "이동", "정보"]]
             st.dataframe(df, hide_index=True, width="stretch")
