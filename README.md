@@ -2,20 +2,6 @@
 
 여행 일수와 가고 싶은 장소를 고르면 방문 순서(동선)를 정하고, 점심·카페·저녁 시간에 근처 식당을 넣어 하루 시간표와 지도를 보여 주는 사이트입니다.
 
-## 파일 구성
-| 파일 | 역할 |
-|---|---|
-| `app.py` | 화면 + 코스 계산 코드 |
-| `busan_data.json` | 관광지 29곳, 식당·카페 31곳, 출발 지점 데이터 |
-| `requirements.txt` | 필요한 라이브러리 목록 (streamlit 하나, 지도용 pydeck은 streamlit에 포함) |
-| `.streamlit/config.toml` | 푸른색 테마 설정 (GitHub에 같이 올려야 색이 적용됨) |
-
-## 로컬 실행
-```bash
-pip install -r requirements.txt
-streamlit run app.py
-```
-브라우저가 자동으로 열립니다 (http://localhost:8501). 세 파일은 같은 폴더에 두어야 합니다.
 
 ## 동작 원리
 1. **데이터 읽기**: `json` 모듈로 `busan_data.json`을 불러온다.
