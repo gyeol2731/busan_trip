@@ -1172,6 +1172,13 @@ def main():
     st.session_state.picked = [n for n in st.session_state.picked if n in info]
 
     st.markdown(CSS, unsafe_allow_html=True)
+    # 오른쪽 위: 사용 설명서(README) 내려받기
+    readme = os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md")
+    if os.path.exists(readme):
+        _, right = st.columns([5, 1])
+        with open(readme, "rb") as f:
+            right.download_button("📖 사용 설명서", f.read(), "부산여행코스추천_사용설명서.md", "text/markdown",
+                                  width="stretch", help="README 파일 다운로드")
     st.markdown('<div class="hero"><h1>🌊 부산 여행 코스 추천</h1>'
                 '<p>가고 싶은 곳만 고르면 동선·식사·시간표를 한 번에</p></div>', unsafe_allow_html=True)
 
