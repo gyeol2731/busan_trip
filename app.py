@@ -6,8 +6,9 @@
 1) busan_data.json 파일에서 관광지·식당 데이터를 읽어온다 (파일 입출력)
 2) 사용자가 고른 장소들을 '가까운 곳부터' 방문하도록 순서를 정한다 (최근접 이웃 + 2-opt 개선)
 3) 전체 일정(일 수)에 맞게 하루 단위로 나눈다
-4) 시간표를 만들면서 점심·카페·저녁 시간에 근처 식당을 넣고, 야경 명소는 저녁 식사 뒤로 보낸다
-5) 표와 지도로 결과를 보여준다
+4) 시간표를 만들면서 점심·카페·저녁 시간에 근처 식당을 넣고, 꼭 지켜야 할 일정(고정 일정)을 끼워 넣는다
+5) 일정마다 위험도(여유·주의·빡빡·불가능)를 계산하고, 불가능하면 대안을 추천한다
+6) 표와 지도로 결과를 보여주고, 사용자가 시간표를 직접 고쳐서 다시 검사할 수 있다
 """
 
 import json
@@ -23,12 +24,13 @@ import streamlit as st
 # app.py와 같은 폴더의 데이터 파일 (실행 위치가 달라도 찾을 수 있게)
 DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "busan_data.json")
 
-# 부산 바다 느낌의 푸른색 팔레트 (R, G, B)
-NAVY = [11, 61, 110]        # 관광지
+# 지도 색 (R, G, B) - 부산 바다 느낌의 푸른색 계열
+NAVY = [21, 101, 192]       # 관광지
 SEA = [30, 136, 229]        # 이동 경로 선
 SKY = [79, 195, 247]        # 식당·카페
-START = [0, 96, 100]        # 출발점
-NIGHT = [63, 45, 140]       # 야경 명소
+START = [0, 150, 136]       # 출발점
+NIGHT = [126, 87, 194]      # 야경 명소
+FIXED = [233, 30, 99]       # 고정 일정
 
 # 부산 지리를 몰라도 고를 수 있도록 지역을 세 권역으로 묶음
 AREA_GROUPS = {
@@ -36,7 +38,7 @@ AREA_GROUPS = {
     "수영·서면·남구": ["수영", "서면", "남구", "금정"],
     "남포·영도·서부": ["남포", "부산역", "영도", "서구", "사하"],
 }
-GROUP_COLORS = {"해운대·기장": [11, 61, 110], "수영·서면·남구": [30, 136, 229], "남포·영도·서부": [0, 150, 160]}
+GROUP_COLORS = {"해운대·기장": [21, 101, 192], "수영·서면·남구": [66, 165, 245], "남포·영도·서부": [0, 150, 160]}
 TAG_ICONS = {"실내": "☔", "핫플": "🔥", "야경": "🌃"}
 
 # 빠른 추천 코스 (버튼 한 번으로 장소와 조건을 채움)
@@ -62,6 +64,9 @@ PRESETS = {
 }
 FEATURED = ["아르떼뮤지엄 부산", "스카이라인 루지 부산", "밀락더마켓", "씨라이프 부산아쿠아리움"]
 
+TIMES_10 = [f"{h:02d}:{m:02d}" for h in range(6, 24) for m in range(0, 60, 10)]   # 10분 단위 시각 목록
+RISK = [("🟢", "여유"), ("🟡", "주의"), ("🟠", "빡빡"), ("🔴", "불가능")]
+
 
 # ──────────────────────────────────────────────
 # 1. 데이터 불러오기
@@ -69,7 +74,16 @@ FEATURED = ["아르떼뮤지엄 부산", "스카이라인 루지 부산", "밀�
 @st.cache_data
 def load_data(path=DATA_FILE):
     with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        data = json.load(f)
+    # 예전 형식의 데이터 파일이어도 오류가 나지 않도록 빠진 항목을 기본값으로 채움
+    for p in data["places"]:
+        p.setdefault("tags", [])
+        p.setdefault("stay", 60)
+        p.setdefault("category", "관광")
+        p.setdefault("desc", "")
+    for r in data["restaurants"]:
+        r.setdefault("desc", "")
+    return data
 
 
 def area_group(area):
@@ -77,6 +91,18 @@ def area_group(area):
         if area in areas:
             return group
     return "기타"
+
+
+def to_dt(hhmm):
+    """'13:30' 같은 문자열을 오늘 날짜의 datetime으로"""
+    h, m = map(int, hhmm.split(":"))
+    return datetime.combine(datetime.today(), time(h, m))
+
+
+def hm(dt):
+    """datetime을 '13:30'으로. 자정을 넘기면 '+1일'을 붙임"""
+    s = dt.strftime("%H:%M")
+    return s + " (+1일)" if dt.date() > datetime.today().date() else s
 
 
 # ──────────────────────────────────────────────
@@ -159,7 +185,7 @@ def split_into_days(start, route, days, mode):
     for p in route:
         costs.append(p["stay"] + travel_minutes(cur, pos(p), mode)[0])
         cur = pos(p)
-    target = sum(costs) / days
+    target = sum(costs) / days if costs else 0
     result, chunk, acc = [], [], 0
     for p, c in zip(route, costs):
         remaining_days = days - len(result)
@@ -175,8 +201,23 @@ def split_into_days(start, route, days, mode):
 
 
 # ──────────────────────────────────────────────
-# 4. 식당 추천 + 시간표 만들기
+# 4. 시간표 만들기 (식당 추천 + 고정 일정)
 # ──────────────────────────────────────────────
+def make_row(kind, label, item, how, mins, arrive, start, stay, want=None):
+    """시간표의 한 줄. 위험도 계산에 필요한 값(도착·희망 시각 등)도 함께 저장"""
+    return {"시작": hm(start), "종료": hm(start + timedelta(minutes=stay)), "구분": label,
+            "장소": item["name"], "이동": "-" if mins is None else f"{how} 약 {mins}분",
+            "정보": item.get("info", ""), "kind": kind, "lat": item["lat"], "lon": item["lon"],
+            "stay": stay, "travel": mins or 0, "how": how, "arrive": arrive, "start_dt": start,
+            "end_dt": start + timedelta(minutes=stay), "want": want, "close": item.get("close")}
+
+
+def free_row(start, end, at):
+    return make_row("free", "🕐 자유", {"name": "자유시간 / 대기", "info": "주변 산책, 쇼핑, 휴식",
+                                         "lat": at[0], "lon": at[1]},
+                    "-", None, start, start, int((end - start).total_seconds() // 60))
+
+
 def pick_restaurant(cur, restaurants, prefs, used, cafe=False):
     """현재 위치에서 가깝고, 좋아하는 음식이면 가산점을 주어 식당 선택"""
     pool = [r for r in restaurants if r["name"] not in used and ((r["food"] == "카페") == cafe)]
@@ -190,106 +231,352 @@ def pick_restaurant(cur, restaurants, prefs, used, cafe=False):
     return min(pool, key=score)
 
 
-def build_day_schedule(day_start_pos, places, restaurants, prefs, used, settings, auto_names):
-    """하루 시간표 만들기. rows(표), path(지도 선), 하루 종료 시각, 낮 일정 종료 시각, 경고 목록을 돌려준다"""
+def build_day_schedule(day_start_pos, places, restaurants, prefs, used, settings, auto_names, fixed):
+    """하루 자동 시간표. fixed = 꼭 지켜야 할 일정 목록(시각 순). rows, path, 종료 시각, 낮 일정 종료 시각을 돌려준다"""
     mode = settings["mode"]
     t = datetime.combine(datetime.today(), settings["start_time"])
     cur = day_start_pos
-    rows, path, warnings = [], [list(day_start_pos[::-1])], []
+    rows, path = [], [list(day_start_pos[::-1])]
     state = {"lunch": False, "dinner": False, "cafe": False}
+    pending = list(fixed)
     daytime_end = None
 
-    def add_row(kind, label, name, info, how, mins, stay, lat, lon):
-        rows.append({"시작": t.strftime("%H:%M"), "종료": (t + timedelta(minutes=stay)).strftime("%H:%M"),
-                     "구분": label, "장소": name, "이동": how if mins is None else f"{how} 약 {mins}분",
-                     "정보": info, "kind": kind, "lat": lat, "lon": lon})
-
-    def add_meal(kind, label, cafe=False):
+    def go_fixed(f):
+        """고정 일정 수행: 일찍 도착하면 기다리고, 늦으면 늦은 채로 기록(위험도에서 경고)"""
         nonlocal t, cur
+        mins, how = travel_minutes(cur, pos(f), mode)
+        arrive = t + timedelta(minutes=mins)
+        if f["want"] - arrive >= timedelta(minutes=10):
+            rows.append(free_row(arrive, f["want"], pos(f)))
+        start = max(arrive, f["want"])
+        rows.append(make_row(f["kind"], "📌 고정", f, how, mins, arrive, start, f["stay"], want=f["want"]))
+        if f["kind"] in ("meal", "cafe"):
+            used.add(f["name"])
+            if f["kind"] == "cafe":
+                state["cafe"] = True
+            elif time(10, 30) <= f["want"].time() <= time(15, 0):
+                state["lunch"] = True
+            elif f["want"].time() >= time(16, 30):
+                state["dinner"] = True
+        t = start + timedelta(minutes=f["stay"])
+        cur = pos(f)
+        path.append([f["lon"], f["lat"]])
+
+    def ensure_room(minutes, end_pos):
+        """다음 일을 하고 나서 고정 일정에 늦을 것 같으면, 고정 일정을 먼저 한다 (20분 여유 포함)"""
+        while pending:
+            f = pending[0]
+            if t + timedelta(minutes=minutes + travel_minutes(end_pos, pos(f), mode)[0] + 20) <= f["want"]:
+                return
+            go_fixed(pending.pop(0))
+
+    def add_meal(key, label, cafe=False):
+        nonlocal t, cur
+        if state[key]:
+            return
         r = pick_restaurant(cur, restaurants, prefs, used, cafe)
         if r is None:
             return
+        full = 50 if cafe else 70
+        stay = full
+
+        def room(rest):
+            """고정 일정 전까지 이 식당에서 쓸 수 있는 시간(분)"""
+            if not pending:
+                return full
+            f = pending[0]
+            spare = (f["want"] - t).total_seconds() / 60 - travel_minutes(cur, pos(rest), mode)[0] \
+                - travel_minutes(pos(rest), pos(f), mode)[0] - 20
+            return min(full, int(spare))
+
+        if room(r) < 40 and pending:
+            # 고정 일정 장소 근처 식당이면 시간이 되는지 확인
+            near = pick_restaurant(pos(pending[0]), restaurants, prefs, used, cafe)
+            if near and room(near) > room(r):
+                r = near
+        if room(r) >= 40:                       # 시간이 빠듯하면 식사를 짧게(최소 40분)
+            stay = room(r)
+        else:
+            ensure_room(travel_minutes(cur, pos(r), mode)[0] + stay, pos(r))
+            if state[key]:                      # 고정 일정이 식사를 대신한 경우
+                return
+            r = pick_restaurant(cur, restaurants, prefs, used, cafe)
         mins, how = travel_minutes(cur, pos(r), mode)
-        t += timedelta(minutes=mins)
-        stay = 50 if cafe else 70
-        add_row(kind, label, r["name"], f'{r["food"]} · {r["desc"]}', how, mins, stay, r["lat"], r["lon"])
+        arrive = t + timedelta(minutes=mins)
+        rows.append(make_row("cafe" if cafe else "meal", label, dict(r, info=f'{r["food"]} · {r["desc"]}'),
+                             how, mins, arrive, arrive, stay))
         used.add(r["name"])
-        t += timedelta(minutes=stay)
+        state[key] = True
+        t = arrive + timedelta(minutes=stay)
         cur = pos(r)
         path.append([r["lon"], r["lat"]])
 
     def wait_until(hh, mm):
         nonlocal t
         target = datetime.combine(t.date(), time(hh, mm))
-        if t < target:                      # 시간이 남으면 자유시간
-            rows.append({"시작": t.strftime("%H:%M"), "종료": target.strftime("%H:%M"), "구분": "🕐 자유",
-                         "장소": "자유시간 / 숙소 휴식", "이동": "-", "정보": "주변 산책, 쇼핑, 휴식",
-                         "kind": "free", "lat": cur[0], "lon": cur[1]})
+        while pending and pending[0]["want"] <= target:     # 그 사이의 고정 일정 먼저
+            go_fixed(pending.pop(0))
+        if t < target:
+            rows.append(free_row(t, target, cur))
             t = target
+
+    def check_meals(p):
+        """다음 장소를 다 보고 나면 끼니가 너무 늦어지는 경우, 먼저 식사 (점심은 15:30 전까지만)"""
+        finish = (t + timedelta(minutes=travel_minutes(cur, pos(p), mode)[0] + p["stay"])).time()
+        if (t.time() >= time(11, 30) or (t.time() >= time(11, 0) and finish > time(13, 30))) \
+                and t.time() < time(15, 30):
+            add_meal("lunch", "🍚 점심")
+        if settings["cafe"] and state["lunch"] and time(15, 0) <= t.time() < time(18, 0):
+            add_meal("cafe", "☕ 카페", cafe=True)
+        if t.time() >= time(17, 30) or (t.time() >= time(17, 0) and finish > time(19, 0)):
+            add_meal("dinner", "🍽️ 저녁")
 
     for p in places:
         if p.get("night") and not state["dinner"]:
             # 야경 명소 앞에서는 저녁을 먼저 먹고 어두워진 뒤 방문
             daytime_end = t
-            if not state["lunch"] and t.time() < time(15, 0):
-                add_meal("meal", "🍚 점심"); state["lunch"] = True
-            if settings["cafe"] and not state["cafe"] and time(14, 0) <= t.time() < time(17, 0):
-                add_meal("cafe", "☕ 카페", cafe=True); state["cafe"] = True
+            if t.time() < time(15, 0):
+                add_meal("lunch", "🍚 점심")
+            if settings["cafe"] and time(14, 0) <= t.time() < time(17, 0):
+                add_meal("cafe", "☕ 카페", cafe=True)
             wait_until(17, 30)
-            add_meal("meal", "🍽️ 저녁"); state["dinner"] = True
-        # 다음 장소를 다 보고 나면 끼니가 너무 늦어지는 경우, 먼저 식사
-        finish = (t + timedelta(minutes=travel_minutes(cur, pos(p), mode)[0] + p["stay"])).time()
-        if not state["lunch"] and (t.time() >= time(11, 30) or (t.time() >= time(11, 0) and finish > time(13, 30))):
-            add_meal("meal", "🍚 점심"); state["lunch"] = True
-        if settings["cafe"] and state["lunch"] and not state["cafe"] and t.time() >= time(15, 0):
-            add_meal("cafe", "☕ 카페", cafe=True); state["cafe"] = True
-        if not state["dinner"] and (t.time() >= time(17, 30) or (t.time() >= time(17, 0) and finish > time(19, 0))):
-            add_meal("meal", "🍽️ 저녁"); state["dinner"] = True
-
+            add_meal("dinner", "🍽️ 저녁")
+        check_meals(p)                                                          # 끼니 먼저
+        ensure_room(travel_minutes(cur, pos(p), mode)[0] + p["stay"], pos(p))   # 다음 장소 때문에 고정 일정에 늦으면 고정 일정 먼저
+        check_meals(p)                                                          # 고정 일정 뒤 끼니 다시 확인
+        ensure_room(travel_minutes(cur, pos(p), mode)[0] + p["stay"], pos(p))
         mins, how = travel_minutes(cur, pos(p), mode)
-        t += timedelta(minutes=mins)
-        info = f'{p["category"]} · {p["desc"]}'
-        close = p.get("close")
-        if close and t.strftime("%H:%M") > close:
-            info = f"⚠️ 입장 마감({close}) 이후 도착 · " + info
-            warnings.append(f'{p["name"]}: 입장 마감 {close} 이후에 도착해요. 순서를 바꾸거나 다른 날로 옮겨 보세요.')
-        if p.get("night"):
-            label = "🌃 야경"
-        elif p["name"] in auto_names:
-            label = "📍 관광(추천)"
-        else:
-            label = "📍 관광"
-        add_row("tour", label, p["name"], info, how, mins, p["stay"], p["lat"], p["lon"])
-        t += timedelta(minutes=p["stay"])
+        arrive = t + timedelta(minutes=mins)
+        label = "🌃 야경" if p.get("night") else ("📍 관광(추천)" if p["name"] in auto_names else "📍 관광")
+        rows.append(make_row("tour", label, dict(p, info=f'{p["category"]} · {p["desc"]}'),
+                             how, mins, arrive, arrive, p["stay"]))
+        t = arrive + timedelta(minutes=p["stay"])
         cur = pos(p)
         path.append([p["lon"], p["lat"]])
 
     if daytime_end is None:
         daytime_end = t
 
-    # 관광이 일찍 끝났어도 식사는 챙기기
-    if places and not state["lunch"] and t.time() < time(15, 0):
-        add_meal("meal", "🍚 점심"); state["lunch"] = True
-    if places and settings["cafe"] and not state["cafe"] and time(14, 0) <= t.time() < time(17, 0):
-        add_meal("cafe", "☕ 카페", cafe=True)
-    if places and not state["dinner"]:
-        wait_until(17, 30)
-        add_meal("meal", "🍽️ 저녁")
+    # 관광이 일찍 끝났어도 식사는 챙기고, 남은 고정 일정 처리
+    if places or fixed:
+        if t.time() < time(15, 0):
+            add_meal("lunch", "🍚 점심")
+        if settings["cafe"] and time(14, 0) <= t.time() < time(17, 0):
+            add_meal("cafe", "☕ 카페", cafe=True)
+        if not state["dinner"]:
+            wait_until(17, 30)
+            add_meal("dinner", "🍽️ 저녁")
+        while pending:
+            go_fixed(pending.pop(0))
 
-    return rows, path, t, daytime_end, warnings
+    return rows, path, t, daytime_end
+
+
+def simulate_custom(start_pos, items, mode, start_time):
+    """사용자가 직접 고친 시간표(순서·머무는 시간·고정 시각)를 그대로 따라가며 시각을 다시 계산"""
+    t = datetime.combine(datetime.today(), start_time)
+    cur = start_pos
+    rows, path = [], [list(start_pos[::-1])]
+    for it in items:
+        mins, how = travel_minutes(cur, pos(it), mode)
+        arrive = t + timedelta(minutes=mins)
+        want = it.get("want")
+        if want and want - arrive >= timedelta(minutes=10):
+            rows.append(free_row(arrive, want, pos(it)))
+        start = max(arrive, want) if want else arrive
+        label = "📌 고정" if want else {"tour": "📍 관광", "meal": "🍽️ 식사", "cafe": "☕ 카페"}[it["kind"]]
+        rows.append(make_row(it["kind"], label, it, how, mins, arrive, start, it["stay"], want=want))
+        t = start + timedelta(minutes=it["stay"])
+        cur = pos(it)
+        path.append([it["lon"], it["lat"]])
+    return rows, path, t
+
+
+# ──────────────────────────────────────────────
+# 5. 위험도 진단 + 대안 추천
+# ──────────────────────────────────────────────
+def assess_day(rows, mode, places, restaurants, day_start, days=1):
+    """하루 시간표의 위험도(0 여유 ~ 3 불가능)와 문제·대안 목록을 계산"""
+    issues = []
+    real = [r for r in rows if r["kind"] != "free"]
+    if not real:
+        return 0, issues
+    names_in_day = {r["장소"] for r in real}
+
+    def add(level, title, alts=()):
+        issues.append({"level": level, "title": title, "alts": list(alts)})
+
+    def taxi_alt(r):
+        """대중교통 구간을 택시로 바꾸면 몇 분 줄어드는지"""
+        if mode != "대중교통" or r["how"] != "대중교통":
+            return None
+        i = rows.index(r)
+        prev = next((q for q in reversed(rows[:i]) if q["kind"] != "free"), None)
+        src = (prev["lat"], prev["lon"]) if prev else day_start
+        taxi = travel_minutes(src, (r["lat"], r["lon"]), "자가용·택시")[0]
+        saved = r["travel"] - taxi
+        return (taxi, saved) if saved > 0 else None
+
+    def prev_real(r):
+        i = rows.index(r)
+        return next((q for q in reversed(rows[:i]) if q["kind"] != "free"), None)
+
+    # ① 고정 일정에 제시간 도착할 수 있는가
+    for r in real:
+        if not r["want"]:
+            continue
+        slack = int((r["want"] - r["arrive"]).total_seconds() // 60)
+        prev = prev_real(r)
+        alts = []
+        tx = taxi_alt(r)
+        if slack < 0:
+            late = -slack
+            alts.append(f"약속 시간을 **{hm(r['arrive'])} 이후**로 늦추기")
+            if prev is None:
+                need = r["want"] - timedelta(minutes=r["travel"] + 10)
+                alts.append(f"하루 시작 시각을 **{need.strftime('%H:%M')} 이전**으로 앞당기기")
+            if days > 1:
+                alts.append("이 일정을 **다른 날**로 옮기기 (④ 표에서 일차 변경)")
+            if prev and not prev["want"]:
+                if prev["stay"] - late >= 30:
+                    alts.append(f"직전 일정 '{prev['장소']}'에서 머무는 시간을 {prev['stay']}분 → **{prev['stay'] - late}분**으로 줄이기")
+                else:
+                    alts.append(f"직전 일정 '{prev['장소']}'을(를) **빼거나 다른 날로 옮기기**")
+            if tx:
+                ok = " → 제시간 도착 가능" if tx[1] >= late else ""
+                alts.append(f"이 구간만 **택시 이용** (약 {tx[0]}분, {tx[1]}분 단축){ok}")
+            add(3, f"📌 '{r['장소']}' {hm(r['want'])}까지 도착할 수 없어요 (약 {late}분 늦음)", alts)
+        elif slack < 10:
+            if tx:
+                alts.append(f"이 구간만 택시 이용 (약 {tx[1]}분 단축)")
+            if prev and not prev["want"] and prev["stay"] > 45:
+                alts.append(f"직전 일정 '{prev['장소']}'을(를) 15분 일찍 마치기")
+            add(2, f"📌 '{r['장소']}' 도착 여유가 {slack}분뿐이에요. 길이 막히면 늦을 수 있어요", alts)
+        elif slack < 20:
+            add(1, f"📌 '{r['장소']}' 도착 여유 {slack}분 — 조금 일찍 출발하는 걸 추천해요")
+
+    # ② 입장 마감 시간
+    for r in real:
+        if not r["close"]:
+            continue
+        close = to_dt(r["close"])
+        if r["start_dt"] > close:
+            alts = ["이 날 **가장 먼저** 방문하도록 순서 바꾸기"]
+            src = next(p for p in places if p["name"] == r["장소"]) if any(p["name"] == r["장소"] for p in places) else None
+            if src:
+                similar = [p for p in places if p["name"] not in names_in_day and not p.get("close")
+                           and (set(p["tags"]) & set(src["tags"]) or p["category"] == src["category"])]
+                if similar:
+                    alt = min(similar, key=lambda p: distance_km(pos(p), pos(src)))
+                    alts.append(f"대신 **'{alt['name']}'** 가기 ({distance_km(pos(alt), pos(src)):.1f}km, 마감 걱정 없음)")
+            add(3, f"⏰ '{r['장소']}' 입장 마감({r['close']}) 이후 도착 ({r['시작']})", alts)
+        elif r["start_dt"] > close - timedelta(minutes=30):
+            add(2, f"⏰ '{r['장소']}' 마감({r['close']}) 직전 도착 ({r['시작']})", ["순서를 앞으로 당기기"])
+
+    # ③ 하루 안에 끝나는가
+    end = rows[-1]["end_dt"]
+    limit = datetime.combine(datetime.today(), time(22, 0))
+    if end > limit:
+        over = int((end - limit).total_seconds() // 60)
+        droppable = sorted([r for r in real if r["kind"] == "tour" and not r["want"]],
+                           key=lambda r: r["stay"], reverse=True)
+        drop, saved = [], 0
+        for r in droppable:
+            if saved >= over:
+                break
+            drop.append(r["장소"])
+            saved += r["stay"] + 15
+        alts = ["여행 일수를 하루 늘리기"]
+        if drop:
+            alts.append("**" + ", ".join(f"'{d}'" for d in drop) + f"** 빼기 (약 {saved}분 확보)")
+        if day_start_time(rows) > time(8, 0):
+            alts.append("하루 시작 시각을 1~2시간 앞당기기")
+        if end.date() > datetime.today().date() or end > limit + timedelta(hours=1, minutes=30):
+            add(3, f"🌙 하루 안에 끝낼 수 없는 일정이에요 (종료 {hm(end)})", alts)
+        else:
+            add(2, f"🌙 밤 늦게 끝나요 (종료 {hm(end)})", alts)
+    elif end > limit - timedelta(hours=1):
+        add(1, f"🌙 21시 이후에 끝나는 일정이에요 (종료 {hm(end)})")
+
+    # ④ 이동이 너무 많은가
+    total = max(1, (end - rows[0]["arrive"]).total_seconds() / 60 + rows[0]["travel"])
+    moving = sum(r["travel"] for r in real)
+    if moving / total > 0.35:
+        alts = []
+        if mode == "대중교통":
+            alts.append("이동 수단을 '자가용·택시'로 바꾸면 이동시간이 크게 줄어요")
+        alts.append("같은 권역의 장소끼리 같은 날로 묶기 (지역 필터 활용)")
+        add(1, f"🚌 이동 시간이 하루의 {moving / total * 100:.0f}%예요 (약 {moving}분)", alts)
+
+    # ⑤ 점심 시간 확보
+    spans_lunch = rows[0]["arrive"].time() < time(12, 0) and end.time() > time(14, 0)
+    has_lunch = any(r["kind"] == "meal" and time(10, 30) <= r["start_dt"].time() <= time(15, 0) for r in real)
+    if spans_lunch and not has_lunch:
+        noon = min(real, key=lambda r: abs((r["start_dt"] - datetime.combine(datetime.today(), time(12, 30))).total_seconds()))
+        near = min([q for q in restaurants if q["food"] != "카페"] or restaurants,
+                   key=lambda q: distance_km(pos(q), (noon["lat"], noon["lon"])))
+        add(1, "🍚 점심 시간이 비어 있어요", [f"'{noon['장소']}' 근처 **'{near['name']}'**에서 점심 넣기"])
+
+    level = max([i["level"] for i in issues], default=0)
+    issues.sort(key=lambda i: -i["level"])
+    return level, issues
+
+
+def day_start_time(rows):
+    return (rows[0]["arrive"] - timedelta(minutes=rows[0]["travel"])).time()
+
+
+# ──────────────────────────────────────────────
+# 6. 전체 코스 만들기
+# ──────────────────────────────────────────────
+def lookup_item(name, places, restaurants):
+    """장소·식당 이름으로 정보 찾기 (고정 일정·직접 수정에 사용)"""
+    for p in places:
+        if p["name"] == name:
+            return dict(p, kind="tour", info=f'{p["category"]} · {p["desc"]}')
+    for r in restaurants:
+        if r["name"] == name:
+            return dict(r, kind="cafe" if r["food"] == "카페" else "meal", stay=60,
+                        info=f'{r["food"]} · {r["desc"]}')
+    return None
+
+
+def match_fixed_days(day_plans, fixed, places, restaurants):
+    """고정 일정이 있는 날에는, 그 장소와 가까운 장소 묶음이 오도록 일차별 묶음 순서를 바꾼다"""
+    from itertools import permutations
+    if not fixed or len(day_plans) < 2 or len(day_plans) > 6:
+        return day_plans
+    spots = {}
+    for f in fixed:
+        item = lookup_item(f["name"], places, restaurants)
+        spots.setdefault(f["day"] - 1, []).append(pos(item))
+
+    def cost(order):
+        total = 0
+        for day, chunk_idx in enumerate(order):
+            chunk = day_plans[chunk_idx]
+            for sp in spots.get(day, []):
+                if chunk:
+                    total += min(distance_km(sp, pos(p)) for p in chunk)
+        return total
+
+    best = min(permutations(range(len(day_plans))), key=cost)
+    return [day_plans[i] for i in best]
 
 
 def make_plan(places, restaurants, starts, opt):
-    """선택한 장소로 여러 날의 코스를 만든다 (화면과 분리된 순수 계산 부분)"""
-    selected = [p for p in places if p["name"] in opt["picked"]]
+    """선택한 장소로 여러 날의 코스를 만든다 (화면과 분리된 계산 부분)"""
+    fixed_names = {f["name"] for f in opt["fixed"]}
+    selected = [p for p in places if p["name"] in opt["picked"] and p["name"] not in fixed_names]
     mode = opt["mode"]
     hotel_pos, first_pos = tuple(starts[opt["hotel"]]), tuple(starts[opt["arrive"]])
     route = two_opt(first_pos, nearest_neighbor(first_pos, selected))
     day_plans = split_into_days(first_pos, route, opt["days"], mode)
+    day_plans = match_fixed_days(day_plans, opt["fixed"], places, restaurants)
 
     settings = {"mode": mode, "start_time": opt["start_time"], "cafe": opt["cafe"]}
     used, day_results, auto_added = set(), [], []
-    in_plan = {p["name"] for p in selected}
+    in_plan = {p["name"] for p in selected} | fixed_names
 
     def can_add(c):                     # 자동 추가 후보 조건
         if c["name"] in in_plan or c.get("night"):
@@ -300,43 +587,67 @@ def make_plan(places, restaurants, starts, opt):
 
     for i, day_places in enumerate(day_plans):
         start_pos = first_pos if i == 0 else hotel_pos
+        fixed = []
+        for f in opt["fixed"]:
+            if f["day"] == i + 1:
+                item = lookup_item(f["name"], places, restaurants)
+                fixed.append(dict(item, want=to_dt(f["time"]), stay=f["stay"]))
+        fixed.sort(key=lambda f: f["want"])
+
         def schedule(order):
             trial = set(used)
             return order, trial, build_day_schedule(start_pos, order, restaurants, opt["prefs"], trial,
-                                                    settings, set(auto_added))
+                                                    settings, set(auto_added), fixed)
 
         while True:
             day_places, trial_used, built = schedule(order_day(start_pos, day_places))
             # 입장 마감에 늦는 곳이 있으면, 마감 있는 곳을 먼저 가는 순서도 시도해서 더 나은 쪽 선택
             closers = sorted([p for p in day_places if p.get("close") and not p.get("night")],
                              key=lambda p: p["close"])
-            if built[4] and closers:
+            late = [r for r in built[0] if r["close"] and r["start_dt"] > to_dt(r["close"])]
+            if late and closers:
                 others = [p for p in day_places if p not in closers]
                 alt = schedule(closers + order_day(pos(closers[-1]), others))
-                if len(alt[2][4]) < len(built[4]):
+                alt_late = [r for r in alt[2][0] if r["close"] and r["start_dt"] > to_dt(r["close"])]
+                if len(alt_late) < len(late):
                     day_places, trial_used, built = alt
-            rows, path, end_t, daytime_end, warns = built
-            # 낮 관광이 16시 전에 끝나면 근처 명소를 하나씩 추가
-            candidates = [c for c in places if can_add(c)
-                          and min(distance_km(pos(c), pos(p)) for p in day_places) <= 6]   # 6km 이내만
+            rows, path, end_t, daytime_end = built
+            # 낮 관광이 16시 전에 끝나면 6km 이내의 근처 명소를 하나씩 추가
+            anchors = day_places + fixed
+            candidates = [c for c in places if can_add(c) and anchors
+                          and min(distance_km(pos(c), pos(p)) for p in anchors) <= 6]
             limit = datetime.combine(datetime.today().date(), time(16, 0))
-            if not (opt["fill"] and day_places and candidates and daytime_end < limit):
+            if not (opt["fill"] and anchors and candidates and daytime_end < limit):
                 break
-            extra = min(candidates, key=lambda c: min(distance_km(pos(c), pos(p)) for p in day_places))
+            extra = min(candidates, key=lambda c: min(distance_km(pos(c), pos(p)) for p in anchors))
             day_places.append(extra)
             in_plan.add(extra["name"])
             auto_added.append(extra["name"])
         used = trial_used
-        back, _ = travel_minutes(path[-1][::-1], hotel_pos, mode)
-        day_results.append({"rows": rows, "path": path, "end": end_t, "back": back, "warnings": warns,
-                            "start": start_pos, "start_name": opt["arrive"] if i == 0 else opt["hotel"],
-                            "km": route_length(start_pos, day_places)})
+        day_results.append(finish_day(rows, path, start_pos, opt["arrive"] if i == 0 else opt["hotel"],
+                                      hotel_pos, opt, places, restaurants))
     return {"days": day_results, "total": len(in_plan), "auto": auto_added}
 
 
+def finish_day(rows, path, start_pos, start_name, hotel_pos, opt, places, restaurants):
+    """하루 결과 묶기 + 위험도 계산"""
+    level, issues = assess_day(rows, opt["mode"], places, restaurants, start_pos, opt["days"]) if rows else (0, [])
+    back = travel_minutes(tuple(path[-1][::-1]), hotel_pos, opt["mode"])[0]
+    km = sum(distance_km(tuple(a[::-1]), tuple(b[::-1])) for a, b in zip(path, path[1:]))
+    return {"rows": rows, "path": path, "end": rows[-1]["end_dt"] if rows else None, "back": back,
+            "start": start_pos, "start_name": start_name, "km": km, "level": level, "issues": issues}
+
+
 # ──────────────────────────────────────────────
-# 5. 지도 그리기
+# 7. 지도 그리기
 # ──────────────────────────────────────────────
+def is_dark():
+    try:
+        return st.context.theme.type == "dark"
+    except Exception:
+        return False
+
+
 def map_links(name):
     q = quote("부산 " + name)
     return f"https://map.kakao.com/link/search/{q}", f"https://map.naver.com/p/search/{q}"
@@ -405,28 +716,31 @@ def place_labels(points, zoom, font=14, skip_overlap=False):
 
 
 def render_map(points, path=None, font=14, height=460, width_px=650, skip_overlap=False):
+    dark = is_dark()
     lat, lon, zoom = fit_view(points, width=width_px, height=height - 80)
     labels = place_labels(points, zoom, font, skip_overlap)
     layers = []
-    if path:
-        layers.append(pdk.Layer("PathLayer", [{"path": path}], get_path="path", get_color=SEA,
-                                width_min_pixels=4, opacity=0.8))
+    if path and len(path) > 1:
+        layers.append(pdk.Layer("PathLayer", [{"path": path}], get_path="path",
+                                get_color=[100, 181, 246] if dark else SEA, width_min_pixels=4, opacity=0.85))
     layers += [
         pdk.Layer("ScatterplotLayer", points, get_position="[lon, lat]", get_fill_color="color",
                   get_radius="radius", radius_units="'pixels'", stroked=True,
-                  get_line_color=[255, 255, 255], line_width_min_pixels=2, pickable=True),
+                  get_line_color=[14, 23, 38] if dark else [255, 255, 255], line_width_min_pixels=2,
+                  pickable=True),
         pdk.Layer("TextLayer", labels, get_position="[lon, lat]", get_text="label",
-                  get_size=font, get_color=[13, 43, 69], get_text_anchor="anchor",
+                  get_size=font, get_color=[230, 238, 248] if dark else [13, 43, 69], get_text_anchor="anchor",
                   get_alignment_baseline="'center'", get_pixel_offset="offset",
                   # pydeck은 문자열 옵션을 함수로 바꾸므로, 글자 그대로 넘길 값은 따옴표로 한 번 더 감싼다
                   character_set="'auto'",                       # 한글 표시용
                   font_family="'Malgun Gothic, Apple SD Gothic Neo, Noto Sans KR, sans-serif'",
-                  background=True, get_background_color=[255, 255, 255, 230],
+                  background=True, get_background_color=[26, 39, 64, 230] if dark else [255, 255, 255, 230],
                   background_padding=[5, 2], font_weight=700),
     ]
     view = pdk.ViewState(latitude=lat, longitude=lon, zoom=zoom)
-    st.pydeck_chart(pdk.Deck(layers=layers, initial_view_state=view, height=height,
-                             map_style=pdk.map_styles.CARTO_LIGHT, tooltip={"text": "{tip}"}), height=height)
+    style = pdk.map_styles.CARTO_DARK if dark else pdk.map_styles.CARTO_LIGHT
+    st.pydeck_chart(pdk.Deck(layers=layers, initial_view_state=view, height=height, map_style=style,
+                             tooltip={"text": "{tip}"}), height=height)
 
 
 def draw_day_map(day):
@@ -438,10 +752,15 @@ def draw_day_map(day):
         if r["kind"] == "free":
             continue
         n += 1
-        color = (NIGHT if "야경" in r["구분"] else NAVY) if r["kind"] == "tour" else SKY
+        if r["want"]:
+            color = FIXED
+        elif r["kind"] == "tour":
+            color = NIGHT if "야경" in r["구분"] else NAVY
+        else:
+            color = SKY
         points.append({"lat": r["lat"], "lon": r["lon"], "label": f'{n}. {r["장소"]}',
                        "tip": f'{n}. {r["장소"]} ({r["시작"]}~{r["종료"]})',
-                       "color": color, "radius": 9 if r["kind"] == "tour" else 7})
+                       "color": color, "radius": 9 if r["kind"] == "tour" or r["want"] else 7})
     render_map(points, path=day["path"])
 
 
@@ -452,35 +771,39 @@ def draw_overview_map(places, picked):
                "tip": f'{p["name"]} · {p["area"]} / {p["category"]}',
                "color": GROUP_COLORS.get(area_group(p["area"]), NAVY),
                "radius": 10 if p["name"] in picked else 6} for p in places]
-    # 담은 장소의 라벨을 먼저 배치해서 항상 보이게
-    points.sort(key=lambda q: q["radius"], reverse=True)
+    points.sort(key=lambda q: q["radius"], reverse=True)          # 담은 장소 라벨을 먼저 배치
     render_map(points, font=12, height=520, width_px=800, skip_overlap=True)
 
 
 # ──────────────────────────────────────────────
-# 6. 화면 구성
+# 8. 화면 구성
 # ──────────────────────────────────────────────
+# 라이트·다크 모드 모두에서 자연스럽도록 반투명 색만 사용 (배경·글자색은 config.toml 테마가 담당)
 CSS = """
 <style>
 .hero {background: linear-gradient(120deg, #0B3D6E 0%, #1565C0 55%, #4FC3F7 100%);
        padding: 28px 32px; border-radius: 16px; color: white; margin-bottom: 18px;}
-.hero h1 {color: white; margin: 0; font-size: 2.1rem;}
-.hero p {color: #E3F2FD; margin: 6px 0 0 0;}
-[data-testid="stSidebar"] {background: linear-gradient(180deg, #E3F2FD 0%, #F5FAFF 100%);}
-[data-testid="stMetric"] {background: #E3F2FD; border-radius: 12px; padding: 10px 14px;}
-.step {font-size: 2rem; font-weight: 800; color: #1565C0; line-height: 1;}
+.hero h1 {color: white !important; margin: 0; font-size: 2.1rem;}
+.hero p {color: #E3F2FD !important; margin: 6px 0 0 0;}
+[data-testid="stMetric"] {background: rgba(66, 165, 245, 0.12); border: 1px solid rgba(66, 165, 245, 0.25);
+                          border-radius: 12px; padding: 10px 14px;}
+.step {font-size: 2rem; font-weight: 800; color: #42A5F5; line-height: 1;}
 .legend span {display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin: 0 4px 0 12px;
               vertical-align: middle;}
 </style>
 """
 
-DEFAULTS = {"picked": [], "days": 2, "mode": "대중교통", "rain": False, "result": None, "result_opt": None}
+DEFAULTS = {"picked": [], "days": 2, "mode": "대중교통", "rain": False, "result": None, "result_opt": None,
+            "fixed_ver": 0, "result_ver": 0,
+            "fixed_base": pd.DataFrame({"일차": pd.Series(dtype="Int64"), "시작": pd.Series(dtype="object"),
+                                        "장소": pd.Series(dtype="object"),
+                                        "머무는 시간(분)": pd.Series(dtype="Int64"), "메모": pd.Series(dtype="object")})}
 
 
-def apply_preset(name):
+def apply_preset(name, valid):
     """빠른 추천 코스 버튼: 장소와 조건을 한 번에 채운다 (위젯이 그려지기 전에 실행되는 콜백)"""
     p = PRESETS[name]
-    st.session_state.picked = list(p["places"])
+    st.session_state.picked = [n for n in p["places"] if n in valid]
     st.session_state.days = p["days"]
     st.session_state.rain = p["rain"]
     if "mode" in p:
@@ -498,16 +821,29 @@ def clear_places():
     st.session_state.result = None
 
 
+def fill_fixed_example(valid):
+    """고정 일정 예시 한 줄 넣기"""
+    name = "씨라이프 부산아쿠아리움" if "씨라이프 부산아쿠아리움" in valid else sorted(valid)[0]
+    st.session_state.fixed_base = pd.DataFrame({"일차": pd.Series([1], dtype="Int64"), "시작": ["14:00"],
+                                                "장소": [name], "머무는 시간(분)": pd.Series([90], dtype="Int64"),
+                                                "메모": ["예매 완료"]})
+    st.session_state.fixed_ver += 1
+
+
 def tag_text(p):
-    return " ".join(TAG_ICONS[t] + t for t in p.get("tags", []))
+    return " ".join(TAG_ICONS[t] + t for t in p.get("tags", []) if t in TAG_ICONS)
+
+
+def tag_icons(p):
+    return "".join(TAG_ICONS[t] for t in p.get("tags", []) if t in TAG_ICONS)
 
 
 def show_intro(places, info, filtered):
     """코스를 만들기 전 초기 화면: 사용 방법 + 명소 지도 + 인기 핫플"""
     st.markdown("#### 🧭 이렇게 사용해요")
     steps = [("1", "조건 입력", "왼쪽에서 여행 일수·출발 지점·숙소·이동 수단·먹고 싶은 음식을 정해요."),
-             ("2", "장소 고르기", "추천 코스 버튼을 누르거나, 지역·테마 필터와 검색으로 가고 싶은 곳을 담아요."),
-             ("3", "코스 확인", "동선 지도, 식사가 포함된 시간표, 지도 앱 링크를 확인하고 CSV로 저장해요.")]
+             ("2", "장소 고르기", "추천 코스 버튼을 누르거나, 지역·테마 필터와 검색으로 가고 싶은 곳을 담아요. 예약한 일정이 있으면 ④에 적어요."),
+             ("3", "코스 확인·수정", "동선 지도와 시간표, 위험도를 확인하고 시간표를 직접 고쳐 다시 검사할 수 있어요.")]
     for col, (num, title, body) in zip(st.columns(3), steps):
         with col.container(border=True):
             st.markdown(f'<div class="step">{num}</div>', unsafe_allow_html=True)
@@ -521,19 +857,87 @@ def show_intro(places, info, filtered):
     shown = [info[n] for n in filtered] or places
     draw_overview_map(shown, st.session_state.picked)
 
-    st.markdown("#### 🔥 요즘 뜨는 부산 핫플")
-    for col, name in zip(st.columns(len(FEATURED)), FEATURED):
-        p = info[name]
-        with col.container(border=True):
-            st.markdown(f"**{p['name']}**")
-            st.caption(f"{p['area']} · {p['category']}  \n{tag_text(p)}")
-            st.write(p["desc"])
-            picked = name in st.session_state.picked
-            st.button("✔ 담았어요" if picked else "➕ 코스에 담기", key=f"feat_{name}", disabled=picked,
-                      on_click=add_place, args=(name,), width="stretch")
+    featured = [n for n in FEATURED if n in info]
+    if featured:
+        st.markdown("#### 🔥 요즘 뜨는 부산 핫플")
+        for col, name in zip(st.columns(len(featured)), featured):
+            p = info[name]
+            with col.container(border=True):
+                st.markdown(f"**{p['name']}**")
+                st.caption(f"{p['area']} · {p['category']}  \n{tag_text(p)}")
+                st.write(p["desc"])
+                picked = name in st.session_state.picked
+                st.button("✔ 담았어요" if picked else "➕ 코스에 담기", key=f"feat_{name}", disabled=picked,
+                          on_click=add_place, args=(name,), width="stretch")
 
 
-def show_result(result, opt, places):
+def show_risk(level, issues):
+    """위험도 결과와 대안 표시"""
+    icon, word = RISK[level]
+    if not issues:
+        st.success(f"{icon} 위험도 **{word}** — 무리 없는 일정이에요.")
+        return
+    box = {0: st.success, 1: st.info, 2: st.warning, 3: st.error}[level]
+    lines = []
+    for it in issues:
+        lines.append(f"{RISK[it['level']][0]} {it['title']}")
+        lines += [f"    - 💡 {a}" for a in it["alts"]]
+    box(f"**{icon} 위험도: {word}**\n\n" + "\n".join(f"- {ln}" if not ln.startswith("    ") else ln for ln in lines))
+
+
+TABLE_COLS = ["시작", "종료", "구분", "장소", "이동", "정보"]
+
+
+def custom_editor(i, d, opt, places, restaurants, all_names):
+    """시간표를 표에서 직접 고치고(순서·머무는 시간·고정 시각) 다시 검사"""
+    base = pd.DataFrame([{"순서": n + 1, "장소": r["장소"], "머무는 시간(분)": int(r["stay"]),
+                          "고정 시작": r["want"].strftime("%H:%M") if r["want"] else None}
+                         for n, r in enumerate([r for r in d["rows"] if r["kind"] != "free"])])
+    base["순서"] = base["순서"].astype("Int64")
+    base["고정 시작"] = base["고정 시작"].astype("object")
+    base["머무는 시간(분)"] = base["머무는 시간(분)"].astype("Int64")
+    st.caption("순서 숫자를 바꾸면 방문 순서가 바뀌어요. 맨 아래 빈 줄에 장소를 추가하거나, 줄을 선택해 삭제할 수 있어요. "
+               "'고정 시작'을 정하면 그 시각에 맞춰 기다리고, 늦으면 위험도로 알려줘요.")
+    edited = st.data_editor(
+        base, key=f"edit_{i}_{st.session_state.result_ver}", num_rows="dynamic", hide_index=True, width="stretch",
+        column_config={
+            "순서": st.column_config.NumberColumn("순서", min_value=1, step=1, required=True, width="small"),
+            "장소": st.column_config.SelectboxColumn("장소", options=all_names, required=True, width="large"),
+            "머무는 시간(분)": st.column_config.NumberColumn("머무는 시간(분)", min_value=10, max_value=480,
+                                                         step=10, default=60, required=True),
+            "고정 시작": st.column_config.SelectboxColumn("고정 시작 (선택)", options=TIMES_10),
+        })
+    if st.button("🔍 수정한 시간표 검사하기", key=f"check_{i}", type="primary"):
+        items = []
+        for _, row in edited.dropna(subset=["장소"]).sort_values("순서", na_position="last").iterrows():
+            it = lookup_item(row["장소"], places, restaurants)
+            if it is None:
+                continue
+            stay = row["머무는 시간(분)"]
+            it["stay"] = int(stay) if pd.notna(stay) else 60
+            want = row.get("고정 시작")
+            it["want"] = to_dt(want) if isinstance(want, str) and want else None
+            items.append(it)
+        if not items:
+            st.warning("장소가 한 곳 이상 있어야 해요.")
+            return
+        rows, path, _ = simulate_custom(d["start"], items, opt["mode"], opt["start_time"])
+        hotel_pos = tuple(load_data()["start_points"][opt["hotel"]])
+        st.session_state[f"custom_{i}"] = dict(finish_day(rows, path, d["start"], d["start_name"], hotel_pos,
+                                                          opt, places, restaurants), ver=st.session_state.result_ver)
+
+    custom = st.session_state.get(f"custom_{i}")
+    if custom and custom["ver"] == st.session_state.result_ver:     # 코스를 새로 만들면 이전 수정본은 숨김
+        st.markdown("**수정한 시간표 검사 결과**")
+        show_risk(custom["level"], custom["issues"])
+        st.dataframe(pd.DataFrame(custom["rows"])[TABLE_COLS], hide_index=True, width="stretch")
+        if st.button("✅ 이 시간표로 바꾸기", key=f"apply_{i}"):
+            st.session_state.result["days"][i] = custom
+            del st.session_state[f"custom_{i}"]
+            st.rerun()
+
+
+def show_result(result, opt, places, restaurants):
     st.success(f"총 {result['total']}곳 · {opt['days']}일 코스를 만들었어요!")
     if result["auto"]:
         st.caption("➕ 시간이 남아 근처 명소를 추가했어요: " + ", ".join(result["auto"]))
@@ -542,7 +946,7 @@ def show_result(result, opt, places):
     if opt["rain"]:
         indoor = [p for p in places if "실내" in p["tags"]]
         outdoor = [p for p in places if p["name"] in opt["picked"] and "실내" not in p["tags"]]
-        if outdoor:
+        if outdoor and indoor:
             lines = []
             for p in outdoor:
                 alt = min(indoor, key=lambda q: distance_km(pos(p), pos(q)))
@@ -551,7 +955,13 @@ def show_result(result, opt, places):
     if opt["mode"] == "대중교통" and "황령산 봉수대" in opt["picked"]:
         st.info("🚗 황령산 봉수대는 대중교통으로 가기 어려워요. 택시 이용을 추천해요.")
 
-    tabs = st.tabs([f"{i + 1}일차" for i in range(opt["days"])])
+    # 일차별 위험도 요약
+    summary = " · ".join(f"{i + 1}일차 {RISK[d['level']][0]} {RISK[d['level']][1]}" for i, d in enumerate(result["days"]) if d["rows"])
+    if summary:
+        st.markdown(f"**일정 위험도** — {summary}")
+
+    all_names = [p["name"] for p in places] + [r["name"] for r in restaurants]
+    tabs = st.tabs([f"{i + 1}일차 {RISK[d['level']][0] if d['rows'] else ''}" for i, d in enumerate(result["days"])])
     all_rows = []
     for i, (tab, d) in enumerate(zip(tabs, result["days"])):
         with tab:
@@ -560,22 +970,22 @@ def show_result(result, opt, places):
                 continue
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("방문 장소", f'{sum(r["kind"] == "tour" for r in d["rows"])}곳')
-            c2.metric("관광지 간 이동거리(직선)", f'{d["km"]:.1f} km')
-            c3.metric("일정 종료", d["end"].strftime("%H:%M"))
-            c4.metric("숙소까지", f'약 {d["back"]}분')
-            for w in d["warnings"]:
-                st.warning(w)
-            if d["end"].time() > time(22, 0) or d["end"].date() > datetime.today().date():
-                st.warning("이날 일정이 늦게 끝나요. 장소를 줄이거나 여행 일수를 늘려 보세요.")
+            c2.metric("총 이동거리(직선)", f'{d["km"]:.1f} km')
+            c3.metric("일정 종료", hm(d["end"]))
+            c4.metric("위험도", f'{RISK[d["level"]][0]} {RISK[d["level"]][1]}')
+            show_risk(d["level"], d["issues"])
 
             draw_day_map(d)
-            st.caption("진한 파랑 = 관광지 · 보라 = 야경 · 하늘색 = 식당·카페 · 청록 = 출발점 / 숫자는 방문 순서")
+            st.caption(f"진한 파랑 = 관광지 · 보라 = 야경 · 분홍 = 고정 일정 · 하늘색 = 식당·카페 · 청록 = 출발점 / "
+                       f"숫자는 방문 순서 · 숙소까지 약 {d['back']}분")
 
-            df = pd.DataFrame(d["rows"])[["시작", "종료", "구분", "장소", "이동", "정보"]]
-            st.dataframe(df, hide_index=True, width="stretch")
+            st.dataframe(pd.DataFrame(d["rows"])[TABLE_COLS], hide_index=True, width="stretch")
             all_rows += [dict(r, 일차=f"{i + 1}일차") for r in d["rows"]]
 
-            with st.expander("지도 앱에서 열기"):
+            with st.expander("✏️ 이 날 시간표 직접 수정하기"):
+                custom_editor(i, d, opt, places, restaurants, all_names)
+
+            with st.expander("🔗 지도 앱에서 열기"):
                 for r in d["rows"]:
                     if r["kind"] == "free":
                         continue
@@ -583,7 +993,7 @@ def show_result(result, opt, places):
                     st.markdown(f'{r["구분"]} **{r["장소"]}** — [카카오맵]({kakao}) · [네이버지도]({naver})')
 
     if all_rows:
-        csv = pd.DataFrame(all_rows)[["일차", "시작", "종료", "구분", "장소", "이동", "정보"]].to_csv(index=False)
+        csv = pd.DataFrame(all_rows)[["일차"] + TABLE_COLS].to_csv(index=False)
         st.download_button("📥 전체 일정 CSV로 저장", csv.encode("utf-8-sig"), "busan_trip_plan.csv",
                            "text/csv", width="stretch")
 
@@ -592,17 +1002,24 @@ def show_about():
     with st.expander("⚙️ 이 서비스는 코스를 이렇게 만들어요"):
         st.markdown("""
 **만든 이유** — 부산은 명소가 해운대·광안리·원도심·기장으로 넓게 흩어져 있어, 처음 가는 사람은
-"어디부터 가야 덜 헤매는지", "그 근처에서 뭘 먹어야 하는지" 정하기 어렵습니다.
-가고 싶은 곳만 고르면 **동선·식사·쉬는 시간까지 포함된 시간표**를 만들어 주는 것이 목표입니다.
+"어디부터 가야 덜 헤매는지", "그 근처에서 뭘 먹어야 하는지", "이 일정이 정말 가능한지" 판단하기 어렵습니다.
+가고 싶은 곳만 고르면 **동선·식사·쉬는 시간까지 포함된 시간표**를 만들고, **무리한 일정은 미리 경고**하는 것이 목표입니다.
 
 **코스 계산 방법**
 1. **거리**: 위도·경도로 하버사인 공식을 써서 직선거리를 구하고, 도로 보정(×1.4)을 거쳐 이동시간을 추정합니다.
    가까우면 도보, 멀면 대중교통(시속 20km + 환승 10분) 또는 차량(시속 30km) 속도를 적용합니다.
 2. **방문 순서**: 가장 가까운 곳부터 방문(최근접 이웃)한 뒤, 2-opt 방식으로 경로를 다듬어 이동거리를 줄입니다.
-3. **일차 나누기**: 순서를 유지하면서 하루 소요시간이 비슷해지도록 나눕니다.
-4. **시간표**: 11:30 이후 점심, 15:00 이후 카페, 17:30 이후 저녁을 넣습니다 (다음 장소 때문에 끼니가 너무 늦어지면 먼저 식사). 식당은 현재 위치에서 가까운 곳을 고르고 선호 음식에 가산점을 줍니다.
-5. **야경 명소**(🌃)는 자동으로 저녁 식사 뒤로 보내고, **입장 마감 시간**이 있는 곳은 늦게 도착하면 경고합니다.
-6. **빈 시간 채우기**: 낮 관광이 16시 전에 끝나면 6km 이내의 근처 명소를 추가합니다. 비 오는 날 모드에서는 실내 명소만 추가합니다.
+3. **일차 나누기**: 순서를 유지하면서 하루 소요시간이 비슷해지도록 나누고, 고정 일정이 있는 날에는 그 근처 장소 묶음을 배정합니다.
+4. **시간표**: 11:30 이후 점심, 15:00 이후 카페, 17:30 이후 저녁을 넣습니다 (다음 장소 때문에 끼니가 너무 늦어지면 먼저 식사).
+5. **고정 일정**(📌): 예약처럼 시각이 정해진 일정은 20분 여유를 두고 맞추며, 그 전에 다른 곳을 들르면 늦을 것 같으면 바로 이동합니다. 시간이 빠듯하면 식사를 짧게(최소 40분) 잡습니다.
+6. **야경 명소**(🌃)는 저녁 식사 뒤로 보내고, **입장 마감 시간**이 있는 곳은 먼저 가는 순서도 시도합니다.
+7. **빈 시간 채우기**: 낮 관광이 16시 전에 끝나면 6km 이내의 근처 명소를 추가합니다. 비 오는 날 모드에서는 실내 명소만 추가합니다.
+
+**위험도 진단** — 🟢 여유 · 🟡 주의 · 🟠 빡빡 · 🔴 불가능
+- 고정 일정 도착 여유: 늦으면 🔴, 10분 미만 🟠, 20분 미만 🟡
+- 입장 마감 이후 도착 🔴, 마감 30분 전 이내 🟠
+- 22시 이후 종료 🟠, 23시 30분 이후·자정 넘김 🔴 / 이동시간이 하루의 35% 이상, 점심 시간이 없으면 🟡
+- 불가능한 경우: 약속 시각 조정, 직전 일정 단축·삭제, 택시 구간, 비슷한 근처 장소, 뺄 장소 목록을 대안으로 추천합니다.
 
 **한계** — 이동시간은 직선거리로 추정한 값이며, 좌표와 영업 정보는 직접 정리한 데이터라 실제와 다를 수 있습니다.
 """)
@@ -616,11 +1033,13 @@ def main():
     data = load_data()
     places, restaurants, starts = data["places"], data["restaurants"], data["start_points"]
     info = {p["name"]: p for p in places}
+    # 데이터 파일이 바뀌어 사라진 장소가 선택되어 있으면 정리 (오류 방지)
+    st.session_state.picked = [n for n in st.session_state.picked if n in info]
 
     st.markdown(CSS, unsafe_allow_html=True)
     st.markdown('<div class="hero"><h1>🌊 부산 여행 코스 추천</h1>'
-                '<p>가고 싶은 곳만 고르면 동선을 짜고, 중간중간 근처 맛집·카페와 쉬는 시간까지 넣어 드려요.</p></div>',
-                unsafe_allow_html=True)
+                '<p>가고 싶은 곳만 고르면 동선을 짜고, 중간중간 근처 맛집·카페와 쉬는 시간까지 넣어 드려요. '
+                '무리한 일정은 위험도로 알려 드려요.</p></div>', unsafe_allow_html=True)
 
     # ---- 사이드바: 여행 조건 입력 ----
     with st.sidebar:
@@ -635,7 +1054,7 @@ def main():
 
         st.header("② 취향")
         foods = sorted({r["food"] for r in restaurants if r["food"] != "카페"})
-        prefs = st.multiselect("먹고 싶은 음식", foods, default=["돼지국밥", "밀면", "해산물"])
+        prefs = st.multiselect("먹고 싶은 음식", foods, default=[f for f in ["돼지국밥", "밀면", "해산물"] if f in foods])
         cafe = st.checkbox("오후에 카페 들르기", True)
         fill = st.checkbox("시간이 남으면 근처 명소 자동 추가", True)
         rain = st.toggle("☔ 비 오는 날 모드 (실내 위주 추천)", key="rain")
@@ -645,7 +1064,8 @@ def main():
 
     st.markdown("**⚡ 빠른 추천 코스** — 누르면 장소와 일정이 자동으로 채워져요")
     for col, (name, p) in zip(st.columns(len(PRESETS)), PRESETS.items()):
-        col.button(name, key=f"preset_{name}", on_click=apply_preset, args=(name,), width="stretch", help=p["desc"])
+        col.button(name, key=f"preset_{name}", on_click=apply_preset, args=(name, set(info)),
+                   width="stretch", help=p["desc"])
         col.caption(p["desc"])
 
     f1, f2 = st.columns([3, 2])
@@ -658,13 +1078,14 @@ def main():
             return False
         return all(t in p["tags"] for t in themes)
 
-    filtered = [p["name"] for p in sorted(places, key=lambda p: (list(AREA_GROUPS).index(area_group(p["area"]))
-                                                                  if area_group(p["area"]) in AREA_GROUPS else 9,
+    group_order = list(AREA_GROUPS)
+    filtered = [p["name"] for p in sorted(places, key=lambda p: (group_order.index(area_group(p["area"]))
+                                                                  if area_group(p["area"]) in group_order else 9,
                                                                   p["area"], p["name"])) if visible(p)]
     options = filtered + [n for n in st.session_state.picked if n not in filtered]   # 이미 고른 곳은 유지
     picked = st.multiselect(
         f"장소 검색 (현재 조건에 맞는 장소 {len(filtered)}곳)", options, key="picked",
-        format_func=lambda n: f'{n} · {info[n]["area"]} ' + "".join(TAG_ICONS[t] for t in info[n]["tags"]),
+        format_func=lambda n: f'{n} · {info[n]["area"]} {tag_icons(info[n])}',
         placeholder="장소 이름이나 지역으로 검색 (예: 해운대, 시장, 영도)",
         help="☔ 실내(우천 시 추천) · 🔥 핫플 · 🌃 야경")
 
@@ -681,22 +1102,68 @@ def main():
         else:
             st.dataframe(table, hide_index=True, width="stretch")
 
+    # ---- 고정 일정 입력 ----
+    all_names = [p["name"] for p in places] + [r["name"] for r in restaurants]
+    st.subheader("④ 꼭 지켜야 할 일정 (선택)")
+    with st.expander("📌 예약한 일정이나 꼭 가야 하는 시간이 있다면 적어 주세요", expanded=False):
+        st.caption("표의 빈 줄을 눌러 추가해요. 코스를 만들 때 이 시각에 맞춰 다른 일정을 배치하고, "
+                   "도착이 어렵거나 빠듯하면 위험도와 대안을 알려 드려요.")
+        fixed_df = st.data_editor(
+            st.session_state.fixed_base, key=f"fixed_{st.session_state.fixed_ver}", num_rows="dynamic",
+            hide_index=True, width="stretch",
+            column_config={
+                "일차": st.column_config.SelectboxColumn("일차", options=list(range(1, 6)), required=True,
+                                                       default=1, width="small"),
+                "시작": st.column_config.SelectboxColumn("시작 시각", options=TIMES_10, required=True,
+                                                       default="13:00", width="small"),
+                "장소": st.column_config.SelectboxColumn("장소·식당", options=all_names, required=True, width="large"),
+                "머무는 시간(분)": st.column_config.NumberColumn("머무는 시간(분)", min_value=10, max_value=480,
+                                                             step=10, default=60, required=True),
+                "메모": st.column_config.TextColumn("메모 (예: 예매 완료)"),
+            })
+        st.button("예시 한 줄 넣기", on_click=fill_fixed_example, args=(set(info),))
+
+    fixed, fixed_msgs = [], []
+    for _, row in fixed_df.iterrows():
+        if pd.isna(row["장소"]) or pd.isna(row["시작"]) or pd.isna(row["일차"]):
+            continue
+        if int(row["일차"]) > days:
+            fixed_msgs.append(f"'{row['장소']}'은(는) {int(row['일차'])}일차라서 여행 일수({days}일) 밖이에요. 일수를 늘리거나 일차를 바꿔 주세요.")
+            continue
+        if row["장소"] not in all_names:
+            continue
+        stay = row["머무는 시간(분)"]
+        fixed.append({"day": int(row["일차"]), "time": row["시작"], "name": row["장소"],
+                      "stay": int(stay) if pd.notna(stay) else 60})
+    # 같은 날 고정 일정끼리 시간이 겹치는지 바로 확인
+    for a in fixed:
+        for b in fixed:
+            if a is not b and a["day"] == b["day"] and a["time"] < b["time"] \
+                    and to_dt(a["time"]) + timedelta(minutes=a["stay"]) > to_dt(b["time"]):
+                fixed_msgs.append(f"{a['day']}일차 '{a['name']}'({a['time']}, {a['stay']}분)이 "
+                                  f"'{b['name']}'({b['time']})와 시간이 겹쳐요.")
+    for m in fixed_msgs:
+        st.warning(m)
+    if fixed:
+        st.caption("📌 고정 일정 " + ", ".join(f"{f['day']}일차 {f['time']} {f['name']}" for f in fixed))
+
     opt = {"picked": list(picked), "days": int(days), "arrive": arrive, "hotel": hotel, "start_time": start_time,
-           "mode": mode, "prefs": list(prefs), "cafe": cafe, "fill": fill, "rain": rain}
+           "mode": mode, "prefs": list(prefs), "cafe": cafe, "fill": fill, "rain": rain, "fixed": fixed}
 
     if st.button("🗺️ 여행 코스 만들기", type="primary", width="stretch"):
-        if not picked:
+        if not picked and not fixed:
             st.warning("장소를 한 곳 이상 골라 주세요. 위의 빠른 추천 코스를 눌러 시작해도 좋아요.")
             st.session_state.result = None
         else:
             with st.spinner("동선을 계산하고 있어요..."):
                 st.session_state.result = make_plan(places, restaurants, starts, opt)
                 st.session_state.result_opt = opt
+                st.session_state.result_ver += 1
 
     if st.session_state.result:
         if st.session_state.result_opt != opt:
             st.info("🔄 조건이 바뀌었어요. '여행 코스 만들기'를 다시 누르면 반영돼요. (아래는 이전 결과)")
-        show_result(st.session_state.result, st.session_state.result_opt, places)
+        show_result(st.session_state.result, st.session_state.result_opt, places, restaurants)
     else:
         show_intro(places, info, filtered)
 
